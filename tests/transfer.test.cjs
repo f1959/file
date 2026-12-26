@@ -62,6 +62,47 @@ test('the two entry points use identical transfer logic', () => {
   assert.equal(read('public/app.js'), source);
 });
 
+test('neither page sets the old browser tab title', () => {
+  for (const page of [html, read('public/index.html')]) {
+    assert.doesNotMatch(page, /<title>\s*Private Send\s*<\/title>/i);
+  }
+});
+
+test('only the admin log shows unused 3-digit codes, preserving leading zeros', async t => {
+  const now = new Date().toISOString();
+  const old = new Date(Date.now() - 8 * 86400000).toISOString();
+  const rows = [
+    { original_name: 'ready.txt', code: '007', code_used_at: null, created_at: now },
+    { original_name: 'zero.txt', code: '000', code_used_at: null, created_at: now },
+    { original_name: 'used.txt', code: '892', code_used_at: now, created_at: now },
+    { original_name: 'legacy.txt', code: '123456', code_used_at: null, created_at: now },
+    { original_name: 'expired.txt', code: '753', code_used_at: null, created_at: old }
+  ].map(row => ({ ...row, object_path: row.original_name }));
+  const normal = await openPage(t, { rows });
+  assert.ok(normal.el('adminPanel').classList.contains('hidden'));
+  assert.equal(normal.el('adminLogList').children.length, 0);
+
+  const admin = await openPage(t, { admin: true, rows, storage: {
+    remove: async ([path]) => ({ data: [{ name: path }] })
+  } });
+  const list = admin.el('adminLogList');
+  const displayed = () => Array.from(list.querySelectorAll('.admin-transfer-code'), el => el.textContent);
+  assert.ok(!admin.el('adminPanel').classList.contains('hidden'));
+  assert.deepEqual(displayed(), ['007', '000']);
+  const headers = Array.from(list.querySelectorAll('.admin-log-head'), el => el.textContent);
+  assert.match(headers.find(line => line.includes('ready.txt')), /007/);
+  assert.doesNotMatch(headers.find(line => line.includes('used.txt')), /892/);
+  assert.doesNotMatch(headers.find(line => line.includes('legacy.txt')), /123|456/);
+  assert.doesNotMatch(list.textContent, /expired\.txt/);
+
+  rows[0].code_used_at = now;
+  admin.el('adminRefreshBtn').click();
+  await nextTurn();
+  assert.deepEqual(displayed(), ['000']);
+  await admin.logoutUpload();
+  assert.equal(list.children.length, 0);
+});
+
 for (const action of ['remove', 'clear']) {
   test(action + ' skips pending files without interrupting the active file', async t => {
     const uploaded = [];

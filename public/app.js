@@ -790,6 +790,7 @@ async function adminDownload(objectPath, originalName, contentType) {
 
 function renderAdminRows(rows) {
   adminLogList.innerHTML = '';
+  if (!adminUser) return;
 
   if (!rows.length) {
     setStatus(adminLogStatus, 'No transfer logs found.');
@@ -810,8 +811,14 @@ function renderAdminRows(rows) {
 
     const top = document.createElement('div');
     top.className = 'admin-log-head';
-    const codeState = row.code_used_at ? 'used' : 'active';
-    top.textContent = `${row.original_name} · ${codeState}`;
+    const unused = row.code_used_at === null;
+    top.textContent = `${row.original_name} · ${unused ? 'active' : 'used'}`;
+    if (unused && /^\d{3}$/.test(row.code)) {
+      const code = document.createElement('code');
+      code.className = 'admin-transfer-code';
+      code.textContent = row.code;
+      top.append(' · Code', code);
+    }
 
     const meta = document.createElement('div');
     meta.className = 'admin-log-meta';

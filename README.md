@@ -235,6 +235,7 @@ Optional (recommended) global config object before loading `app.js`:
 - Side A: enter one code, or press `+` to add up to 10 code boxes and download several codes in one run.
 - Side B upload login: enter upload user password in the single input and press keyboard Enter (or click Enter button).
 - Side B admin login: type `admin` and submit once, then type admin password in the same input and submit again.
+- The admin log shows the original three digits, including leading zeros, for unexpired codes that have not been claimed. Refresh the log to check for recent downloads. A code is marked used when claimed, even if the file transfer later fails.
 - If you accidentally entered admin mode, type `admin` and submit again to cancel admin mode.
 
 ## Notes

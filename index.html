@@ -7,7 +7,6 @@
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
     <link rel="icon" href="data:," />
-    <title>Private Send</title>
     <style>
       :root {
         --bg: #212121;
@@ -599,6 +598,20 @@
         font-weight: 700;
       }
       @media (max-width: 860px){ .grid{ grid-template-columns: 1fr; } }
+      .admin-log-head {
+        overflow-wrap: anywhere;
+      }
+      .admin-transfer-code {
+        display: inline-block;
+        margin-left: 6px;
+        padding: 2px 8px;
+        border-radius: 6px;
+        background: var(--accent-soft);
+        color: #9cf5d7;
+        font: 700 1rem var(--font-mono);
+        letter-spacing: .1em;
+        user-select: all;
+      }
     </style>
   </head>
   <body>
@@ -650,6 +663,6 @@
       </div>
     </div>
 
-    <script type="module" src="./app.js?v=20261226a"></script>
+    <script type="module" src="./app.js?v=20261226b"></script>
   </body>
 </html>
