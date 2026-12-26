@@ -5,8 +5,8 @@ This app is fully client-side and uses only Supabase.
 ## What changed
 - Normal user gets a short code and downloader can use it **one time only**.
 - After first download, that code cannot be reused.
-- File is kept for up to **7 days** for admin log access.
-- Admin can view transfer logs and download files within 7 days.
+- The download window lasts **7 days**. Admins can download files from the transfer log during that window.
+- Opening or refreshing the admin log also attempts to remove the 25 oldest expired transfers. Files may remain in storage until cleanup runs successfully. Use a scheduled backend job if deletion must happen on a fixed schedule.
 
 ## Accounts you need in Supabase Auth
 Create these users in **Authentication -> Users**:
@@ -242,8 +242,17 @@ Optional (recommended) global config object before loading `app.js`:
 - Admin account can upload files over 50 MB by auto-splitting into 50MB parts (`filename.ext.001`, `.002`, ...), each part with its own code.
 - Server-side upload limit is aligned to 50 MB as well.
 - You can upload multiple files in one batch.
-- Selected files appear in a queue under upload area; click `×` to remove/cancel before upload.
+- Click `×` to remove a pending file, even while another file uploads. Clearing the queue lets the current file finish. New files wait for the next batch.
+- Keep all codes for split files. If a part fails, the app attempts to remove the uploaded parts and their transfer records. A cleanup warning requires checking both Storage and the transfers table.
 - New codes are 3 digits.
 - Legacy 6-digit code input is still accepted.
 - You can paste several codes into Side A; the app will make extra code boxes for them when possible, up to 10 total.
 - Supabase JS SDK now uses CDN fallback order (`esm.sh` -> `jsdelivr` -> `unpkg`) to reduce network/CDN-specific load failures.
+
+## Retrying a download
+
+The server consumes a code before the browser receives the file. If the browser receives the transfer details but fails to fetch the file, retry in the same tab within two minutes or before expiry, whichever comes first. The app keeps the transfer details in memory only. A refresh or a closed tab loses the retry. Successful items are removed from the input fields. Check your browser's download list to confirm the save.
+
+## Local checks
+
+Use Node.js 24.15 or newer in the 24.x line and pnpm. Run `pnpm install --frozen-lockfile`, `pnpm run check`, then `pnpm test`. The tests use a simulated Supabase client with the HTML and JavaScript from the site. They make no requests to the production project. Keep `app.js` and `public/app.js` in sync.

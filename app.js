@@ -35,6 +35,9 @@ const RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const CODE_LENGTH = 3;
 const LEGACY_CODE_LENGTH = 6;
 const MAX_DOWNLOAD_CODES = 10;
+const EXPIRY_BATCH_SIZE = 25;
+const DOWNLOAD_RETRY_MS = 2 * 60 * 1000;
+const pendingDownloads = new Map();
 
 function isValidHttpUrl(value) {
   try {
@@ -93,7 +96,7 @@ let adminUser = null;
 let selectedUploadFiles = [];
 let uploadFileQueue = [];
 let awaitingAdminPassword = false;
-
+let uploadInProgress = false;
 
 function setStatus(target, message, error = false) {
   if (!target) return;
@@ -130,7 +133,7 @@ function queueSummary(item) {
   const statusLabel = {
     queued: 'Queued',
     uploading: `Uploading ${item.progress || 0}%`,
-    uploaded: `Uploaded (code: ${item.code || '-'})`,
+    uploaded: `Uploaded (${item.parts?.map((part) => part.code).join(', ') || '-'})`,
     failed: `Failed${item.error ? `: ${item.error}` : ''}`
   };
   return statusLabel[item.status] || 'Queued';
@@ -190,6 +193,10 @@ function renderUploadQueue() {
 function syncSelectionUI() {
   selectedUploadFiles = uploadFileQueue.map((item) => item.file);
   updateSelectedFileName(selectedUploadFiles);
+  generatedCode.textContent = uploadFileQueue
+    .flatMap((item) => item.parts || [])
+    .map((part) => `${part.code} - ${part.name}`)
+    .join('\n');
   renderUploadQueue();
 }
 
@@ -200,7 +207,7 @@ function appendToQueue(files) {
     file,
     status: 'queued',
     progress: 0,
-    code: '',
+    parts: [],
     error: ''
   }));
   uploadFileQueue = [...uploadFileQueue, ...additions];
@@ -208,7 +215,7 @@ function appendToQueue(files) {
 }
 
 function removeFromQueue(queueId) {
-  uploadFileQueue = uploadFileQueue.filter((item) => item.id !== queueId);
+  uploadFileQueue = uploadFileQueue.filter((item) => item.id !== queueId || item.status === 'uploading');
   syncSelectionUI();
 }
 
@@ -218,7 +225,8 @@ function updateQueueItem(queueId, patch) {
 }
 
 function clearQueue() {
-  uploadFileQueue = [];
+  // A file already in flight must finish, including all its parts.
+  uploadFileQueue = uploadFileQueue.filter((item) => item.status === 'uploading');
   syncSelectionUI();
 }
 
@@ -239,23 +247,6 @@ function getDownloadCodes() {
 function updateAddDownloadCodeButton() {
   if (!addDownloadCodeBtn) return;
   addDownloadCodeBtn.disabled = getDownloadInputs().length >= MAX_DOWNLOAD_CODES;
-}
-
-function parseDownloadCodeGroups(value) {
-  const raw = String(value || '').trim();
-  if (!raw) return [];
-
-  const digitTokens = raw.split(/\D+/).filter(Boolean);
-  if (digitTokens.length > 1) {
-    return digitTokens.map(onlyDigits).filter(Boolean);
-  }
-
-  const allDigits = raw.replace(/\D/g, '');
-  if (allDigits.length > LEGACY_CODE_LENGTH && allDigits.length % CODE_LENGTH === 0) {
-    return allDigits.match(new RegExp(`.{1,${CODE_LENGTH}}`, 'g')) || [];
-  }
-
-  return allDigits ? [onlyDigits(allDigits)] : [];
 }
 
 function addDownloadCodeInput(value = '') {
@@ -281,6 +272,7 @@ function addDownloadCodeInput(value = '') {
   removeBtn.setAttribute('aria-label', 'Remove code');
   removeBtn.textContent = '×';
   removeBtn.addEventListener('click', () => {
+    if (downloadBtn.disabled) return;
     row.remove();
     const inputs = getDownloadInputs();
     if (!inputs.length) addDownloadCodeInput();
@@ -297,18 +289,35 @@ function addDownloadCodeInput(value = '') {
 
 function handleDownloadCodeInput(event) {
   const target = event.target;
-  if (!(target instanceof HTMLInputElement)) return;
+  if (target instanceof HTMLInputElement) target.value = onlyDigits(target.value);
+}
 
-  const rawValue = target.value;
-  const digitGroups = parseDownloadCodeGroups(rawValue);
-  target.value = onlyDigits(rawValue);
-
-  if (digitGroups.length <= 1) return;
-
-  target.value = onlyDigits(digitGroups[0]);
-  for (const group of digitGroups.slice(1, MAX_DOWNLOAD_CODES)) {
-    if (!addDownloadCodeInput(group)) break;
+// Read the clipboard before the browser truncates it to maxlength="6".
+function handleCodePaste(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const raw = event.clipboardData?.getData('text')?.trim();
+  if (!raw || /^\d{1,6}$/.test(raw)) return;
+  event.preventDefault();
+  const codes = /^\d+$/.test(raw) && raw.length % CODE_LENGTH === 0
+    ? raw.match(/\d{3}/g) : raw.split(/[\s,;|]+/);
+  if (!codes.every((code) => /^(?:\d{3}|\d{6})$/.test(code))) {
+    setStatus(downloadStatus, 'Paste complete 3 or 6 digit codes.', true);
+    return;
   }
+  const fields = getDownloadInputs();
+  const empty = fields.filter((field) => field !== input && !field.value);
+  const capacity = 1 + empty.length + MAX_DOWNLOAD_CODES - fields.length;
+  if (codes.length > capacity) {
+    setStatus(downloadStatus, `Maximum ${MAX_DOWNLOAD_CODES} values at once.`, true);
+    return;
+  }
+  input.value = codes.shift();
+  for (const code of codes) {
+    const field = empty.shift() || addDownloadCodeInput();
+    field.value = code;
+  }
+  setStatus(downloadStatus, '');
 }
 
 function randomCode() {
@@ -362,7 +371,7 @@ function refreshUploadAuthUI() {
   const loggedInAdmin = Boolean(adminUser);
   const canUpload = loggedInUploader || loggedInAdmin;
 
-  if (uploadBtn) uploadBtn.disabled = !canUpload;
+  if (uploadBtn) uploadBtn.disabled = !canUpload || uploadInProgress;
   if (fileInput) fileInput.disabled = !canUpload;
 
   if (uploadLogoutBtn) uploadLogoutBtn.style.display = loggedInUploader || loggedInAdmin ? 'inline-block' : 'none';
@@ -415,6 +424,7 @@ async function createTransferRowForObject(objectPath, originalName, contentType)
 }
 
 async function loginForUploadOrAdmin() {
+  if (uploadLoginBtn.disabled || uploadInProgress) return;
   if (!ensureSupabaseReady(uploadAuthStatus)) {
     return;
   }
@@ -442,13 +452,15 @@ async function loginForUploadOrAdmin() {
       });
 
       if (error) throw error;
+      if (uploadUser) clearUploadSession();
       adminUser = data.user;
       uploadUser = null;
       uploadLoginPasswordInput.value = '';
       awaitingAdminPassword = false;
       refreshUploadAuthUI();
       setStatus(uploadStatus, '●●');
-      await loadAdminLogs();
+      adminRefreshBtn.disabled = false;
+      void loadAdminLogs();
       return;
     }
 
@@ -471,6 +483,7 @@ async function loginForUploadOrAdmin() {
     });
 
     if (error) throw error;
+    if (adminUser) clearUploadSession();
     uploadUser = data.user;
     adminUser = null;
     uploadLoginPasswordInput.value = '';
@@ -484,20 +497,44 @@ async function loginForUploadOrAdmin() {
   }
 }
 
-async function logoutUpload() {
-  await supabase.auth.signOut();
+function clearUploadSession() {
   uploadUser = null;
   adminUser = null;
-  selectedUploadFiles = [];
   uploadFileQueue = [];
   awaitingAdminPassword = false;
   fileInput.value = '';
   syncSelectionUI();
   uploadLoginPasswordInput.value = '';
   if (adminLogList) adminLogList.innerHTML = '';
+  if (adminRefreshBtn) adminRefreshBtn.disabled = false;
   setStatus(adminLogStatus, '');
   refreshUploadAuthUI();
   setStatus(uploadStatus, '');
+}
+
+async function logoutUpload() {
+  if (uploadInProgress || uploadLoginBtn.disabled) return;
+  uploadLoginBtn.disabled = true;
+  clearUploadSession();
+  try {
+    const result = await supabase.auth.signOut();
+    if (result?.error) throw result.error;
+  } catch (error) {
+    setStatus(uploadAuthStatus, error.message || 'Could not confirm sign-out.', true);
+  } finally {
+    uploadLoginBtn.disabled = false;
+  }
+}
+
+async function removeTransferFile(objectPath, removeRecord) {
+  const { data, error } = await supabase.storage.from(BUCKET).remove([objectPath]);
+  if (error) throw error;
+  if (!Array.isArray(data) || !data.length) throw new Error('File removal not confirmed.');
+  if (!removeRecord) return;
+
+  const deleted = await supabase.from('transfers').delete({ count: 'exact' }).eq('object_path', objectPath);
+  if (deleted.error) throw deleted.error;
+  if (deleted.count === 0) throw new Error('Transfer record removal not confirmed.');
 }
 
 async function uploadSingleFile(queueItem) {
@@ -534,8 +571,18 @@ async function uploadSingleFile(queueItem) {
       updateQueueItem(queueItem.id, { progress: Math.min(progress, 100) });
     }
   } catch (error) {
-    if (uploadedPaths.length) {
-      await supabase.storage.from(BUCKET).remove(uploadedPaths).catch(() => {});
+    // Each successful part already has a transfer row. Only admins can
+    // create multi-part uploads and remove those rows.
+    let cleanupFailures = 0;
+    for (const [index, path] of uploadedPaths.entries()) {
+      try {
+        await removeTransferFile(path, Boolean(adminUser) && index < uploadResults.length);
+      } catch {
+        cleanupFailures += 1;
+      }
+    }
+    if (cleanupFailures) {
+      throw new Error(`${error.message || 'Upload failed.'} Cleanup incomplete for ${cleanupFailures} part(s). Contact the admin.`);
     }
     throw error;
   }
@@ -545,6 +592,7 @@ async function uploadSingleFile(queueItem) {
 }
 
 async function uploadFile() {
+  if (uploadInProgress || uploadLoginBtn.disabled) return;
   if (!ensureSupabaseReady(uploadStatus)) return;
   const queuedItems = uploadFileQueue.filter((item) => item.status === 'queued');
   const canUpload = Boolean(uploadUser || adminUser);
@@ -566,28 +614,31 @@ async function uploadFile() {
     }
   }
 
+  uploadInProgress = true;
   uploadBtn.disabled = true;
-  generatedCode.textContent = '';
+  uploadLogoutBtn.disabled = true;
+  uploadLoginBtn.disabled = true;
   setStatus(uploadStatus, 'Working...');
 
   try {
-    const { data: userInfo } = await supabase.auth.getUser();
-    if (!userInfo.user) {
-      await supabase.auth.signOut();
-      uploadUser = null;
-      refreshUploadAuthUI();
+    const { data: userInfo, error: authError } = await supabase.auth.getUser();
+    if (!userInfo?.user || userInfo.user.id !== (adminUser || uploadUser).id) {
+      clearUploadSession();
       throw new Error('Session expired. Re-enter access.');
     }
+    if (authError) throw authError;
 
-    const uploaded = [];
+    let uploaded = 0;
     const failed = [];
 
-    for (const item of queuedItems) {
+    for (const { id } of queuedItems) {
+      // Allow removal while another file is uploading. New files wait for the next batch.
+      const item = uploadFileQueue.find((entry) => entry.id === id && entry.status === 'queued');
+      if (!item) continue;
       try {
-        const results = await uploadSingleFile(item);
-        const firstCode = results[0]?.code || '';
-        updateQueueItem(item.id, { status: 'uploaded', code: firstCode, progress: 100, error: '' });
-        uploaded.push(...results);
+        const parts = await uploadSingleFile(item);
+        updateQueueItem(item.id, { status: 'uploaded', parts, progress: 100, error: '' });
+        uploaded += 1;
       } catch (error) {
         const msg = error.message || 'failed';
         updateQueueItem(item.id, { status: 'failed', error: msg, progress: 0 });
@@ -595,12 +646,13 @@ async function uploadFile() {
       }
     }
 
-    if (!uploaded.length) {
-      throw new Error(failed[0] || 'Upload failed.');
+    if (!uploaded) {
+      if (failed.length) throw new Error(failed[0]);
+      setStatus(uploadStatus, 'Upload canceled.');
+      return;
     }
 
-    generatedCode.textContent = uploaded.map((item) => `${item.code} - ${item.name}`).join('\n');
-    const successText = `${uploaded.length} file(s) uploaded.`;
+    const successText = `${uploaded} file(s) uploaded.`;
     const failText = failed.length ? ` ${failed.length} failed.` : '';
     setStatus(uploadStatus, `Done. ${successText}${failText}`);
 
@@ -613,39 +665,61 @@ async function uploadFile() {
   } catch (error) {
     setStatus(uploadStatus, error.message || 'Action failed', true);
   } finally {
-    uploadBtn.disabled = false;
+    uploadInProgress = false;
+    uploadBtn.disabled = !uploadUser && !adminUser;
+    uploadLogoutBtn.disabled = false;
+    uploadLoginBtn.disabled = false;
   }
 }
 
 async function downloadOneCode(code) {
-  const { data: consumed, error: consumeError } = await supabasePublic.rpc('consume_transfer', {
-    p_code: code
-  });
-
-  if (consumeError) throw consumeError;
-  const transfer = Array.isArray(consumed) ? consumed[0] : consumed;
-
-  if (!transfer) {
-    throw new Error('Value not found or already used.');
+  // consume_transfer marks the code used before Storage sends the bytes.
+  // Keep only a failed receipt, in this tab, for a short manual retry.
+  let receipt = pendingDownloads.get(code);
+  if (receipt && Date.now() >= receipt.expiresAt) {
+    pendingDownloads.delete(code);
+    receipt = null;
+  }
+  if (!receipt) {
+    const { data, error } = await supabasePublic.rpc('consume_transfer', { p_code: code });
+    if (error) throw error;
+    const transfer = Array.isArray(data) ? data[0] : data;
+    if (!transfer) throw new Error('Value not found or already used.');
+    receipt = { transfer };
   }
 
+  const { transfer } = receipt;
   if (!isFresh(transfer.created_at)) {
-    await supabasePublic.storage.from(BUCKET).remove([transfer.object_path]);
-    await supabasePublic.from('transfers').delete().eq('object_path', transfer.object_path);
+    pendingDownloads.delete(code);
     throw new Error('Value expired.');
   }
-
-  const resolved = await resolveTransferFile(transfer, supabasePublic);
+  let resolved;
+  try {
+    resolved = await resolveTransferFile(transfer, supabasePublic);
+  } catch (error) {
+    receipt.expiresAt ??= Math.min(Date.now() + DOWNLOAD_RETRY_MS, Date.parse(transfer.created_at) + RETENTION_MS);
+    const remaining = receipt.expiresAt - Date.now();
+    if (remaining <= 0) throw error;
+    if (!pendingDownloads.has(code)) {
+      pendingDownloads.set(code, receipt);
+      setTimeout(() => {
+        if (pendingDownloads.get(code) === receipt) pendingDownloads.delete(code);
+      }, remaining);
+    }
+    throw new Error(`File retrieval failed. Retry in this tab within ${Math.ceil(remaining / 1000)}s.`);
+  }
+  pendingDownloads.delete(code);
   triggerDownload(resolved.blob, resolved.filename || `download-${code}`, resolved.contentType);
 }
 
 async function downloadWithCode() {
+  if (downloadBtn.disabled) return;
   if (!ensureSupabaseReady(downloadStatus)) return;
 
   const inputs = getDownloadInputs();
   for (const input of inputs) input.value = onlyDigits(input.value);
 
-  const codes = getDownloadCodes().slice(0, MAX_DOWNLOAD_CODES);
+  const codes = [...new Set(getDownloadCodes())].slice(0, MAX_DOWNLOAD_CODES);
   if (!codes.length) {
     setStatus(downloadStatus, 'Enter at least one value.', true);
     return;
@@ -658,6 +732,7 @@ async function downloadWithCode() {
   }
 
   downloadBtn.disabled = true;
+  for (const input of inputs) input.disabled = true;
   if (addDownloadCodeBtn) addDownloadCodeBtn.disabled = true;
   setStatus(downloadStatus, `Checking ${codes.length} item(s)...`);
 
@@ -668,8 +743,11 @@ async function downloadWithCode() {
     for (const code of codes) {
       try {
         await downloadOneCode(code);
+        for (const input of inputs) {
+          if (input.value === code) input.value = '';
+        }
         completed += 1;
-        setStatus(downloadStatus, `Completed ${completed}/${codes.length}.`);
+        setStatus(downloadStatus, `Downloads started: ${completed}/${codes.length}.`);
         await new Promise((resolve) => setTimeout(resolve, 250));
       } catch (error) {
         failed.push(`${code} (${error.message || 'failed'})`);
@@ -677,16 +755,15 @@ async function downloadWithCode() {
     }
 
     if (failed.length) {
-      setStatus(downloadStatus, `Completed ${completed}/${codes.length}. Failed: ${failed.join(', ')}`, true);
+      setStatus(downloadStatus, `Downloads started: ${completed}/${codes.length}. Failed: ${failed.join(', ')}`, true);
       return;
     }
 
-    setStatus(downloadStatus, `Completed ${completed}/${codes.length}. Values are now invalid.`);
-    for (const input of inputs) input.value = '';
-    updateAddDownloadCodeButton();
+    setStatus(downloadStatus, `Downloads started: ${completed}/${codes.length}. Check your browser's downloads.`);
   } catch (error) {
     setStatus(downloadStatus, error.message || 'Action failed', true);
   } finally {
+    for (const input of inputs) input.disabled = false;
     downloadBtn.disabled = false;
     updateAddDownloadCodeButton();
   }
@@ -699,14 +776,15 @@ async function adminDownload(objectPath, originalName, contentType) {
     return;
   }
 
+  const sessionAdmin = adminUser;
   try {
     const resolved = await resolveTransferFile(
       { object_path: objectPath, original_name: originalName, content_type: contentType },
       supabase
     );
-    triggerDownload(resolved.blob, resolved.filename || 'file.bin', resolved.contentType);
+    if (adminUser === sessionAdmin) triggerDownload(resolved.blob, resolved.filename || 'file.bin', resolved.contentType);
   } catch (error) {
-    setStatus(adminLogStatus, error.message || 'Admin download failed.', true);
+    if (adminUser === sessionAdmin) setStatus(adminLogStatus, error.message || 'Admin download failed.', true);
   }
 }
 
@@ -757,10 +835,33 @@ function renderAdminRows(rows) {
   });
 }
 
+async function cleanupExpiredTransfers(sessionAdmin) {
+  const cutoff = new Date(Date.now() - RETENTION_MS).toISOString();
+  const { data: expired, error } = await supabase
+    .from('transfers')
+    .select('object_path')
+    .lt('created_at', cutoff)
+    .order('created_at', { ascending: true })
+    .limit(EXPIRY_BATCH_SIZE);
+  if (error) throw error;
+
+  let failures = 0;
+  for (const row of expired) {
+    if (adminUser !== sessionAdmin) break;
+    try {
+      await removeTransferFile(row.object_path, true);
+    } catch {
+      failures += 1;
+    }
+  }
+  if (failures) throw new Error(`Could not clean up ${failures} expired transfer(s).`);
+}
+
 async function loadAdminLogs() {
-  if (!adminUser) return;
+  if (!adminUser || adminRefreshBtn.disabled) return;
   if (!ensureSupabaseReady(adminLogStatus)) return;
 
+  const sessionAdmin = adminUser;
   adminRefreshBtn.disabled = true;
   setStatus(adminLogStatus, 'Loading...');
 
@@ -772,23 +873,18 @@ async function loadAdminLogs() {
       .limit(200);
 
     if (error) throw error;
-
-    const expiredRows = rows.filter((row) => !isFresh(row.created_at));
-    for (const row of expiredRows) {
-      await supabase.storage.from(BUCKET).remove([row.object_path]).catch(() => {});
-      await supabase.from('transfers').delete().eq('object_path', row.object_path);
-    }
-
-    const activeRows = rows.filter((row) => isFresh(row.created_at));
-    renderAdminRows(activeRows);
+    if (adminUser !== sessionAdmin) return;
+    renderAdminRows(rows);
+    await cleanupExpiredTransfers(sessionAdmin);
   } catch (error) {
-    setStatus(adminLogStatus, error.message || 'Could not load admin logs.', true);
+    if (adminUser === sessionAdmin) setStatus(adminLogStatus, error.message || 'Could not load admin logs.', true);
   } finally {
-    adminRefreshBtn.disabled = false;
+    if (adminUser === sessionAdmin) adminRefreshBtn.disabled = false;
   }
 }
 
 if (downloadCodeRows) {
+  downloadCodeRows.addEventListener('paste', handleCodePaste);
   downloadCodeRows.addEventListener('input', handleDownloadCodeInput);
   downloadCodeRows.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter') return;
@@ -828,7 +924,7 @@ if (uploadQueue) {
     const action = target.dataset.action;
     if (!queueId) return;
     if (action === 'retry') {
-      updateQueueItem(queueId, { status: 'queued', error: '', progress: 0, code: '' });
+      updateQueueItem(queueId, { status: 'queued', error: '', progress: 0, parts: [] });
       setStatus(uploadStatus, 'Queue item ready to retry.');
       return;
     }
@@ -840,7 +936,7 @@ if (uploadQueue) {
 if (clearQueueBtn) {
   clearQueueBtn.addEventListener('click', () => {
     clearQueue();
-    setStatus(uploadStatus, 'Queue cleared.');
+    setStatus(uploadStatus, uploadFileQueue.length ? 'Queue cleared. Current upload will finish.' : 'Queue cleared.');
   });
 }
 
