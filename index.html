@@ -601,6 +601,21 @@
       .admin-log-head {
         overflow-wrap: anywhere;
       }
+      .admin-log-actions {
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .admin-log-actions button {
+        min-height: 34px;
+        padding: 6px 10px;
+        font-size: .82rem;
+      }
+      .admin-log-actions [data-action="revoke"] {
+        color: var(--danger);
+      }
+      .admin-log-meta, .big-code, .status {
+        overflow-wrap: anywhere;
+      }
       .admin-transfer-code {
         display: inline-block;
         margin-left: 6px;
@@ -625,7 +640,7 @@
               <button id="downloadBtn" type="button" aria-label="Submit">↵</button>
             </div>
           </div>
-          <div id="downloadStatus" class="status"></div>
+          <div id="downloadStatus" class="status" role="status"></div>
         </section>
 
         <section class="card" aria-label="Access area">
@@ -653,16 +668,16 @@
             <div class="row">
               <button id="adminRefreshBtn" type="button" aria-label="Refresh">↻</button>
             </div>
-            <div id="adminLogStatus" class="status"></div>
+            <div id="adminLogStatus" class="status" role="status"></div>
             <div id="adminLogList" class="admin-log-list"></div>
           </div>
           <p id="uploadHint" class="status muted"></p>
-          <div id="uploadStatus" class="status"></div>
+          <div id="uploadStatus" class="status" role="status"></div>
           <div id="generatedCode" class="big-code"></div>
         </section>
       </div>
     </div>
 
-    <script type="module" src="./app.js?v=20261226b"></script>
+    <script type="module" src="./app.js?v=20261226c"></script>
   </body>
 </html>

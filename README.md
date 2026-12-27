@@ -1,259 +1,53 @@
-# Private Send (Supabase only)
+# 일회용 코드로 파일 보내기
 
-This app is fully client-side and uses only Supabase.
+[파일 전송 페이지](https://f1959.github.io/file/)는 GitHub Pages에서 열리고, 파일과 전송 기록은 Supabase에 저장됩니다. [노트 저장소](https://github.com/f1959/note)와 만료 정리 작업을 공유합니다.
 
-## What changed
-- Normal user gets a short code and downloader can use it **one time only**.
-- After first download, that code cannot be reused.
-- The download window lasts **7 days**. Admins can download files from the transfer log during that window.
-- Opening or refreshing the admin log also attempts to remove the 25 oldest expired transfers. Files may remain in storage until cleanup runs successfully. Use a scheduled backend job if deletion must happen on a fixed schedule.
+## 보내기와 받기
 
-## Accounts you need in Supabase Auth
-Create these users in **Authentication -> Users**:
-- Upload user email (example): `upload-user@example.com`
-- Admin user email: `admin@email.com`
+- **보내기** 오른쪽에 업로드 계정의 비밀번호를 입력합니다. 파일을 선택하거나 끌어놓고 ↑를 누릅니다. 대기 중인 파일은 ×로 뺄 수 있습니다. 전체 지우기를 눌러도 전송 중인 파일은 끝까지 보냅니다.
+- **용량** 일반 계정은 파일당 50 MiB까지 전송합니다. 관리자는 큰 파일을 50 MiB씩 최대 999조각으로 나눠 올릴 수 있습니다. 모든 조각이 올라간 뒤 원본 파일당 세 자리 코드 하나가 발급됩니다. 등록 결과가 불확실하면 재전송 전에 관리자 기록을 확인하세요.
+- **받기** 왼쪽에 코드를 입력하고 ↵를 누릅니다. 공백이나 줄바꿈으로 구분해 최대 10개까지 붙여 넣을 수 있습니다. 기존 여섯 자리 코드도 받습니다. 새로 분할한 파일은 브라우저가 순서대로 합칩니다. 이전 버전에서 조각별로 발급한 코드는 각 조각에만 유효합니다.
+- **대용량 수신** 분할 파일을 받는 동안 서명 URL 발급 요청 후 85초 이상 지나면 다음 조각을 받기 직전에 같은 수신 요청으로 URL을 갱신합니다. 갱신은 첫 승인 후 최대 24시간까지 가능하며 파일 만료, 코드 취소 또는 재발급 시 중단됩니다.
+- **재시도** 코드는 첫 요청이 승인되면 사용 처리됩니다. 자동 갱신과 별개로, 중간에 끊기면 새로고침 없이 같은 탭에서 최초 요청 후 2분 안에 다시 시도하세요. 이미 받은 조각은 재사용합니다. 수신 확인 전송만 실패했다면 확인만 다시 보냅니다. 재시도 시간이 지나면 관리자에게 새 코드를 요청하세요. 보관 기간이 끝난 파일은 다시 올려야 합니다.
 
-## Storage setup
-Create private bucket:
-- Name: `private-send-files`
-- Visibility: private
+## 관리자
 
-## SQL setup (run all at once)
-Open SQL Editor and run this whole script:
+오른쪽에 `admin`을 입력하고 ↵를 누른 뒤 관리자 비밀번호를 입력합니다. ↻로 최근 7일의 기록을 갱신합니다.
 
-If you get `column "code_used_at" does not exist`, your table is from an older version. The script below now repairs old tables first.
+| 표시 또는 버튼 | 의미 |
+| --- | --- |
+| Active | 아직 사용하지 않은 세 자리 코드는 앞자리 0까지 표시합니다. |
+| Code used · receipt pending | 코드가 사용됐고 브라우저의 수신 확인을 기다립니다. |
+| Browser received | 브라우저가 파일을 받아 수신 확인을 보냈습니다. 디스크 저장 여부는 다운로드 목록에서 확인하세요. |
+| Revoke / Revoked | 코드 사용을 취소합니다. 이미 전달한 데이터는 회수할 수 없고 발급된 서명 URL은 만료될 때까지 유효할 수 있습니다. |
+| Reissue | 사용했거나 취소한 파일도 다시 올리지 않고 새 코드를 발급합니다. 이전 코드는 무효화되고 원래 만료일은 유지됩니다. |
+| Download | 사용자 코드를 쓰지 않고 관리자 권한으로 원본을 받습니다. |
 
-```sql
-create table if not exists public.transfers (
-  code text primary key,
-  object_path text not null unique,
-  original_name text not null,
-  content_type text,
-  created_at timestamptz not null default now(),
-  code_used_at timestamptz
-);
+## 기존 서비스 업데이트
 
--- important: if transfers table already existed from old setup,
--- add missing columns/constraints so new policies/functions work.
-alter table public.transfers
-  add column if not exists object_path text,
-  add column if not exists original_name text,
-  add column if not exists content_type text,
-  add column if not exists created_at timestamptz default now(),
-  add column if not exists code_used_at timestamptz;
+마이그레이션은 기존 `public.transfers` 테이블, `create_transfer`와 `consume_transfer` 함수, 비공개 `private-send-files` 버킷 및 기존 업로드·관리자 읽기 정책이 있는 프로젝트용입니다. 적용 전 데이터와 기존 설정을 백업하고 대상 프로젝트를 확인하세요. **세 SQL 파일을 한 번에 실행하지 마세요.** 마지막 파일은 이전 클라이언트의 접근을 차단하고 자동 삭제를 시작합니다.
 
-alter table public.transfers alter column object_path set not null;
-alter table public.transfers alter column original_name set not null;
-alter table public.transfers alter column created_at set not null;
+1. **설정 확인** 이 저장소의 `app.js`와 `public/app.js`에서 Supabase URL, 공개 anon 키, 업로드·관리자 이메일을 확인합니다. `window.PRIVATE_SEND_CONFIG`로 덮어쓸 수도 있습니다. 첫 SQL의 이메일은 Auth 계정과 일치해야 합니다. 두 번째 SQL의 작업 호출 주소도 해당 프로젝트로 설정하세요. 서비스 역할 키와 작업용 비밀번호는 브라우저나 저장소에 넣지 않습니다.
+2. **DB 준비** [전송 기능](supabase/migrations/20261227010000_delivery.sql)과 [정리 작업 준비](supabase/migrations/20261227020000_retention_setup.sql)를 순서대로 한 번씩 적용합니다. 두 번째 파일은 Cron, pg_net, Vault를 사용하고 작업용 인증 정보를 생성합니다. 이때 자동 정리는 꺼져 있습니다.
+3. **함수 배포** 이 저장소의 [전송 함수](supabase/functions/file-delivery/index.ts)를 `file-delivery`로 배포합니다. 같은 Supabase 프로젝트에 `f1959/note`의 `maintenance/index.ts`와 `maintenance/firestore.ts`를 함께 묶어 `retention-worker`로 배포합니다. 작업용 배포본에 Firebase 프로젝트 ID와 `__FIREBASE_WEB_KEY__` 값을 설정합니다. 정리 함수는 Vault의 전용 인증 값을 직접 검증하므로 해당 함수의 게이트웨이 JWT 검사는 끕니다.
+4. **정리 계정 연결** Firebase 이메일·비밀번호 인증을 준비하고 아래 첫 쿼리를 실행합니다. 반환값은 비동기 HTTP 요청 번호입니다. 해당 요청이 성공한 뒤 두 번째 쿼리에서 UID를 확인합니다.
 
-create unique index if not exists transfers_object_path_key on public.transfers (object_path);
+   ```sql
+   select file_ops.dispatch('provision');
+   select firebase_uid from file_ops.maintenance where singleton;
+   ```
 
-alter table public.transfers enable row level security;
+5. **노트 연결 확인** `f1959/note`의 `firestore.rules` 배포본에서 `__CLEANER_UID__`를 해당 UID로 바꿔 검토 후 게시합니다. `select file_ops.dispatch('check');`로 요청을 보내고 HTTP 응답에서 `authenticated`가 `true`이고 `expiryQueries`가 `[true, true]`인지 확인합니다. 이 검사는 만료 대상 조회까지만 수행합니다.
+6. **화면 교체와 활성화** 두 저장소에서 새 정적 페이지를 함께 배포합니다. 파일 페이지는 루트의 `index.html`과 `app.js`를 사용합니다. 구형 `server.js` API는 새 전송 경로에서 사용하지 않습니다. 준비가 끝나면 [전송 활성화](supabase/migrations/20261227030000_activate_delivery.sql)를 적용합니다. 기존 탭은 새로고침하고 별도 테스트 파일로 수신·취소·재발급을 확인합니다.
 
--- rerun-safe policy cleanup
--- table policies
- drop policy if exists "anon can read active transfers" on public.transfers;
- drop policy if exists "anon can delete expired transfers" on public.transfers;
- drop policy if exists "admin can view logs" on public.transfers;
- drop policy if exists "admin can delete logs" on public.transfers;
+## 보관과 검증
 
--- storage policies
- drop policy if exists "authenticated can upload files" on storage.objects;
- drop policy if exists "anon can read files" on storage.objects;
- drop policy if exists "anon can delete expired files" on storage.objects;
- drop policy if exists "admin can read files" on storage.objects;
- drop policy if exists "admin can delete files" on storage.objects;
+전송 등록 후 7일이 지나면 코드가 만료되고 파일은 관리자 목록에서 사라집니다. `file-note-retention`은 15분마다 실행되어 만료된 파일과 7일 이상 지난 미등록 조각을 정리합니다. 저장된 조각이 모두 사라져야 전송 기록을 지웁니다. 노트는 휴지통에 넣은 시점부터 7일이 지난 항목과 관련 이력, 만료된 삭제 기록을 정리합니다. 처리량 제한이나 오류로 실제 삭제가 늦어질 수 있으니 작업의 HTTP 응답에서 `files.failed`와 `notes.errors`를 확인하세요.
 
--- active code lookup only (code not consumed + not older than 7 days)
-create policy "anon can read active transfers"
-on public.transfers for select
-to anon using (
-  code_used_at is null
-  and created_at > now() - interval '7 days'
-);
+Node.js 24.15 이상 24.x와 pnpm 환경에서 아래 명령으로 화면과 전송 SQL을 검사합니다. 테스트는 모의 Supabase 클라이언트와 로컬 PGlite를 사용합니다. 실제 배포와 정리 작업은 별도로 확인해야 합니다.
 
--- allow anon cleanup for expired rows only
-create policy "anon can delete expired transfers"
-on public.transfers for delete
-to anon using (
-  created_at <= now() - interval '7 days'
-);
-
--- admin can view/delete all transfer logs
-create policy "admin can view logs"
-on public.transfers for select
-to authenticated using (
-  auth.jwt() ->> 'email' = 'admin@email.com'
-);
-
-create policy "admin can delete logs"
-on public.transfers for delete
-to authenticated using (
-  auth.jwt() ->> 'email' = 'admin@email.com'
-);
-
--- upload account can upload objects
-create policy "authenticated can upload files"
-on storage.objects for insert
-to authenticated with check (
-  bucket_id = 'private-send-files'
-);
-
--- anon can read from bucket (download side)
-create policy "anon can read files"
-on storage.objects for select
-to anon using (
-  bucket_id = 'private-send-files'
-);
-
--- anon can delete only expired files from bucket
-create policy "anon can delete expired files"
-on storage.objects for delete
-to anon using (
-  bucket_id = 'private-send-files'
-  and created_at <= now() - interval '7 days'
-);
-
--- admin can read/delete any file in bucket
-create policy "admin can read files"
-on storage.objects for select
-to authenticated using (
-  bucket_id = 'private-send-files'
-  and auth.jwt() ->> 'email' = 'admin@email.com'
-);
-
-create policy "admin can delete files"
-on storage.objects for delete
-to authenticated using (
-  bucket_id = 'private-send-files'
-  and auth.jwt() ->> 'email' = 'admin@email.com'
-);
-
--- upload record creation (authenticated uploader)
-create or replace function public.create_transfer(
-  p_code text,
-  p_object_path text,
-  p_original_name text,
-  p_content_type text,
-  p_created_at timestamptz
-)
-returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
-begin
-  if auth.role() <> 'authenticated' then
-    raise exception 'not authenticated';
-  end if;
-
-  insert into public.transfers (
-    code,
-    object_path,
-    original_name,
-    content_type,
-    created_at,
-    code_used_at
-  )
-  values (
-    p_code,
-    p_object_path,
-    p_original_name,
-    p_content_type,
-    p_created_at,
-    null
-  );
-end;
-$$;
-
-grant execute on function public.create_transfer(text, text, text, text, timestamptz) to authenticated;
-
--- one-time consume code for downloader (anon)
-create or replace function public.consume_transfer(p_code text)
-returns table (
-  code text,
-  object_path text,
-  original_name text,
-  content_type text,
-  created_at timestamptz,
-  code_used_at timestamptz
-)
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  found_row public.transfers%rowtype;
-begin
-  update public.transfers
-  set code_used_at = now()
-  where transfers.code = p_code
-    and transfers.code_used_at is null
-    and transfers.created_at > now() - interval '7 days'
-  returning * into found_row;
-
-  if found_row is null then
-    return;
-  end if;
-
-  code := found_row.code;
-  object_path := found_row.object_path;
-  original_name := found_row.original_name;
-  content_type := found_row.content_type;
-  created_at := found_row.created_at;
-  code_used_at := found_row.code_used_at;
-  return next;
-end;
-$$;
-
-grant execute on function public.consume_transfer(text) to anon;
+```sh
+pnpm install --frozen-lockfile
+pnpm run check
+pnpm test
 ```
-
-## App config in `app.js`
-
-```js
-const SUPABASE_URL = 'YOUR_PROJECT_URL';
-const SUPABASE_ANON_KEY = 'YOUR_ANON_PUBLIC_KEY';
-const SUPABASE_UPLOAD_EMAIL = 'upload-user@example.com';
-const SUPABASE_ADMIN_EMAIL = 'admin@email.com';
-```
-
-Optional (recommended) global config object before loading `app.js`:
-
-```html
-<script>
-  window.PRIVATE_SEND_CONFIG = {
-    SUPABASE_URL: 'YOUR_PROJECT_URL',
-    SUPABASE_ANON_KEY: 'YOUR_ANON_PUBLIC_KEY',
-    SUPABASE_UPLOAD_EMAIL: 'upload-user@example.com',
-    SUPABASE_ADMIN_EMAIL: 'admin@email.com'
-  };
-</script>
-```
-
-## How to use
-- Side A: enter one code, or press `+` to add up to 10 code boxes and download several codes in one run.
-- Side B upload login: enter upload user password in the single input and press keyboard Enter (or click Enter button).
-- Side B admin login: type `admin` and submit once, then type admin password in the same input and submit again.
-- The admin log shows the original three digits, including leading zeros, for unexpired codes that have not been claimed. Refresh the log to check for recent downloads. A code is marked used when claimed, even if the file transfer later fails.
-- If you accidentally entered admin mode, type `admin` and submit again to cancel admin mode.
-
-## Notes
-- Upload max size is 50 MB for normal upload accounts.
-- Admin account can upload files over 50 MB by auto-splitting into 50MB parts (`filename.ext.001`, `.002`, ...), each part with its own code.
-- Server-side upload limit is aligned to 50 MB as well.
-- You can upload multiple files in one batch.
-- Click `×` to remove a pending file, even while another file uploads. Clearing the queue lets the current file finish. New files wait for the next batch.
-- Keep all codes for split files. If a part fails, the app attempts to remove the uploaded parts and their transfer records. A cleanup warning requires checking both Storage and the transfers table.
-- New codes are 3 digits.
-- Legacy 6-digit code input is still accepted.
-- You can paste several codes into Side A; the app will make extra code boxes for them when possible, up to 10 total.
-- Supabase JS SDK now uses CDN fallback order (`esm.sh` -> `jsdelivr` -> `unpkg`) to reduce network/CDN-specific load failures.
-
-## Retrying a download
-
-The server consumes a code before the browser receives the file. If the browser receives the transfer details but fails to fetch the file, retry in the same tab within two minutes or before expiry, whichever comes first. The app keeps the transfer details in memory only. A refresh or a closed tab loses the retry. Successful items are removed from the input fields. Check your browser's download list to confirm the save.
-
-## Local checks
-
-Use Node.js 24.15 or newer in the 24.x line and pnpm. Run `pnpm install --frozen-lockfile`, `pnpm run check`, then `pnpm test`. The tests use a simulated Supabase client with the HTML and JavaScript from the site. They make no requests to the production project. Keep `app.js` and `public/app.js` in sync.

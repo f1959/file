@@ -31,13 +31,15 @@ const SUPABASE_ADMIN_EMAIL = APP_CONFIG.SUPABASE_ADMIN_EMAIL || 'admin@email.com
 const BUCKET = 'private-send-files';
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 const SPLIT_PART_BYTES = 50 * 1024 * 1024; // 50MB per part
+const MAX_UPLOAD_PARTS = 999; // file_register uses three-digit part numbers
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const CODE_LENGTH = 3;
 const LEGACY_CODE_LENGTH = 6;
 const MAX_DOWNLOAD_CODES = 10;
-const EXPIRY_BATCH_SIZE = 25;
 const DOWNLOAD_RETRY_MS = 2 * 60 * 1000;
+const URL_REFRESH_MS = 85 * 1000;
 const pendingDownloads = new Map();
+const pendingAdminDownloads = new Map();
 
 function isValidHttpUrl(value) {
   try {
@@ -133,7 +135,7 @@ function queueSummary(item) {
   const statusLabel = {
     queued: 'Queued',
     uploading: `Uploading ${item.progress || 0}%`,
-    uploaded: `Uploaded (${item.parts?.map((part) => part.code).join(', ') || '-'})`,
+    uploaded: `Uploaded · ${item.transfer?.code || item.transfer?.status || 'complete'}`,
     failed: `Failed${item.error ? `: ${item.error}` : ''}`
   };
   return statusLabel[item.status] || 'Queued';
@@ -194,8 +196,8 @@ function syncSelectionUI() {
   selectedUploadFiles = uploadFileQueue.map((item) => item.file);
   updateSelectedFileName(selectedUploadFiles);
   generatedCode.textContent = uploadFileQueue
-    .flatMap((item) => item.parts || [])
-    .map((part) => `${part.code} - ${part.name}`)
+    .filter((item) => item.transfer?.code)
+    .map(({ transfer }) => `${transfer.code} - ${transfer.name}`)
     .join('\n');
   renderUploadQueue();
 }
@@ -207,7 +209,7 @@ function appendToQueue(files) {
     file,
     status: 'queued',
     progress: 0,
-    parts: [],
+    transfer: null,
     error: ''
   }));
   uploadFileQueue = [...uploadFileQueue, ...additions];
@@ -320,10 +322,6 @@ function handleCodePaste(event) {
   setStatus(downloadStatus, '');
 }
 
-function randomCode() {
-  return String(Math.floor(Math.random() * 1_000)).padStart(CODE_LENGTH, '0');
-}
-
 function cleanFileName(name) {
   const cleaned = String(name || 'file.bin')
     .normalize('NFC')
@@ -344,26 +342,41 @@ function isFresh(createdAt) {
   return Number.isFinite(age) && age <= RETENTION_MS;
 }
 
-async function resolveTransferFile(transfer, storageClient = supabasePublic) {
-  const { data, error } = await storageClient.storage.from(BUCKET).download(transfer.object_path);
-  if (error) throw error;
-  return {
-    blob: data,
-    filename: transfer.original_name || 'download.bin',
-    contentType: transfer.content_type
-  };
+// Retain only complete chunks. Blob composition avoids copying the entire
+// file into a contiguous JavaScript array buffer.
+async function assembleFile(transfer, sources, parts, readPart, status) {
+  if (!Array.isArray(sources) || !sources.length) throw new Error('Missing file parts.');
+  const total = transfer.size_bytes;
+  const checkChunks = total != null && Math.max(1, Math.ceil(total / SPLIT_PART_BYTES)) === sources.length;
+  for (let i = parts.length; i < sources.length; i += 1) {
+    if (sources.length > 1) setStatus(status, `Receiving part ${i + 1} of ${sources.length}…`);
+    const part = await readPart(sources[i], i);
+    if (!(part instanceof Blob)) throw new Error('Missing file data.');
+    if (checkChunks && part.size !== Math.min(SPLIT_PART_BYTES, total - i * SPLIT_PART_BYTES)) {
+      throw new Error(`Part ${i + 1} has the wrong size.`);
+    }
+    parts.push(part);
+  }
+  const file = new Blob(parts, { type: transfer.content_type || 'application/octet-stream' });
+  if (total != null && file.size !== total) {
+    parts.length = 0;
+    throw new Error('The received size does not match the original file.');
+  }
+  return file;
 }
 
-function triggerDownload(blobLike, filename, contentType) {
-  const blob = new Blob([blobLike], { type: contentType || 'application/octet-stream' });
+function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = filename;
+  anchor.download = cleanFileName(filename);
   document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
 }
 
 function refreshUploadAuthUI() {
@@ -387,40 +400,6 @@ function refreshUploadAuthUI() {
     setStatus(uploadAuthStatus, '');
   }
 
-}
-
-async function createUniqueCode() {
-  return randomCode();
-}
-
-function makeSplitPartName(fileName, partIndex) {
-  const safe = cleanFileName(fileName);
-  return `${safe}.${String(partIndex).padStart(3, '0')}`;
-}
-
-async function createTransferRowForObject(objectPath, originalName, contentType) {
-  let code = '';
-  let insertError = null;
-
-  for (let i = 0; i < 30; i += 1) {
-    code = await createUniqueCode();
-    const { error } = await supabase.rpc('create_transfer', {
-      p_code: code,
-      p_object_path: objectPath,
-      p_original_name: originalName,
-      p_content_type: contentType,
-      p_created_at: new Date().toISOString()
-    });
-
-    if (!error) return code;
-
-    insertError = error;
-    const msg = String(error.message || '').toLowerCase();
-    const isDuplicate = msg.includes('duplicate key') || msg.includes('already exists');
-    if (!isDuplicate) break;
-  }
-
-  throw insertError || new Error('Could not create transfer');
 }
 
 async function loginForUploadOrAdmin() {
@@ -498,6 +477,7 @@ async function loginForUploadOrAdmin() {
 }
 
 function clearUploadSession() {
+  for (const id of pendingAdminDownloads.keys()) forgetAdminDownload(id);
   uploadUser = null;
   adminUser = null;
   uploadFileQueue = [];
@@ -526,69 +506,65 @@ async function logoutUpload() {
   }
 }
 
-async function removeTransferFile(objectPath, removeRecord) {
-  const { data, error } = await supabase.storage.from(BUCKET).remove([objectPath]);
-  if (error) throw error;
-  if (!Array.isArray(data) || !data.length) throw new Error('File removal not confirmed.');
-  if (!removeRecord) return;
-
-  const deleted = await supabase.from('transfers').delete({ count: 'exact' }).eq('object_path', objectPath);
-  if (deleted.error) throw deleted.error;
-  if (deleted.count === 0) throw new Error('Transfer record removal not confirmed.');
-}
-
 async function uploadSingleFile(queueItem) {
   const { file } = queueItem;
-  updateQueueItem(queueItem.id, { status: 'uploading', progress: 15, error: '' });
-  const isSplitUpload = file.size > MAX_UPLOAD_BYTES;
-  if (isSplitUpload && !adminUser) {
-    throw new Error('Over 50MB is admin-only.');
-  }
+  updateQueueItem(queueItem.id, { status: 'uploading', progress: 0, error: '' });
+  if (file.size > MAX_UPLOAD_BYTES && !adminUser) throw new Error('Over 50MB is admin-only.');
 
-  const uploadResults = [];
-  const uploadedPaths = [];
-  const totalParts = isSplitUpload ? Math.ceil(file.size / SPLIT_PART_BYTES) : 1;
+  const paths = [];
+  const totalParts = Math.max(1, Math.ceil(file.size / SPLIT_PART_BYTES));
+  if (totalParts > MAX_UPLOAD_PARTS) {
+    throw new Error(`File is too large. Maximum ${MAX_UPLOAD_PARTS} parts of 50 MiB each.`);
+  }
   const uploadId = crypto.randomUUID();
   const extension = cleanAsciiExtension(file.name);
+  const name = cleanFileName(file.name);
+  let registrationPending = false;
 
   try {
     for (let index = 0; index < totalParts; index += 1) {
       const start = index * SPLIT_PART_BYTES;
-      const end = Math.min(file.size, start + SPLIT_PART_BYTES);
-      const partBlob = file.slice(start, end);
-      const partName = totalParts === 1 ? cleanFileName(file.name) : makeSplitPartName(file.name, index + 1);
-      const storagePartName = `${String(index + 1).padStart(3, '0')}${extension}`;
-      const objectPath = `${uploadId}/${storagePartName}`;
-
-      const { error: uploadError } = await supabase.storage.from(BUCKET).upload(objectPath, partBlob, { upsert: false });
-      if (uploadError) throw uploadError;
-      uploadedPaths.push(objectPath);
-
-      const partCode = await createTransferRowForObject(objectPath, partName, file.type || 'application/octet-stream');
-      uploadResults.push({ name: partName, code: partCode });
-
-      const progress = 20 + Math.round(((index + 1) / totalParts) * 80);
-      updateQueueItem(queueItem.id, { progress: Math.min(progress, 100) });
+      const part = file.slice(start, Math.min(file.size, start + SPLIT_PART_BYTES));
+      const path = `v2/${uploadId}/${String(index + 1).padStart(3, '0')}${extension}`;
+      const { error } = await supabase.storage.from(BUCKET).upload(path, part, { upsert: false });
+      if (error) throw error;
+      paths.push(path);
+      updateQueueItem(queueItem.id, { progress: Math.floor(95 * paths.length / totalParts) });
     }
+
+    // Publish a single transfer only when every part is in Storage.
+    registrationPending = true;
+    const { data: code, error, status } = await supabase.rpc('file_register', {
+      p_paths: paths,
+      p_original_name: name,
+      p_content_type: file.type || 'application/octet-stream',
+      p_size_bytes: file.size
+    });
+    if (error) {
+      // A network interruption can hide a successful commit.
+      registrationPending = status === 0 || status >= 500;
+      throw error;
+    }
+    if (typeof code !== 'string' || !/^\d{3}$/.test(code)) throw new Error('Missing transfer code.');
+    return { name, code };
   } catch (error) {
-    // Each successful part already has a transfer row. Only admins can
-    // create multi-part uploads and remove those rows.
-    let cleanupFailures = 0;
-    for (const [index, path] of uploadedPaths.entries()) {
+    if (registrationPending) {
+      throw new Error('Registration result unknown. Check the admin log before retrying.');
+    }
+    let failures = 0;
+    for (const path of paths) {
       try {
-        await removeTransferFile(path, Boolean(adminUser) && index < uploadResults.length);
+        const result = await supabase.storage.from(BUCKET).remove([path]);
+        if (result.error || !result.data?.length) failures += 1;
       } catch {
-        cleanupFailures += 1;
+        failures += 1;
       }
     }
-    if (cleanupFailures) {
-      throw new Error(`${error.message || 'Upload failed.'} Cleanup incomplete for ${cleanupFailures} part(s). Contact the admin.`);
+    if (failures) {
+      throw new Error(`${error.message || 'Upload failed.'} Cleanup incomplete for ${failures} part(s). Contact the admin.`);
     }
     throw error;
   }
-
-  updateQueueItem(queueItem.id, { progress: 100 });
-  return uploadResults;
 }
 
 async function uploadFile() {
@@ -636,8 +612,8 @@ async function uploadFile() {
       const item = uploadFileQueue.find((entry) => entry.id === id && entry.status === 'queued');
       if (!item) continue;
       try {
-        const parts = await uploadSingleFile(item);
-        updateQueueItem(item.id, { status: 'uploaded', parts, progress: 100, error: '' });
+        const transfer = await uploadSingleFile(item);
+        updateQueueItem(item.id, { status: 'uploaded', transfer, progress: 100, error: '' });
         uploaded += 1;
       } catch (error) {
         const msg = error.message || 'failed';
@@ -662,6 +638,7 @@ async function uploadFile() {
 
     fileInput.value = '';
     syncSelectionUI();
+    if (adminUser) void loadAdminLogs();
   } catch (error) {
     setStatus(uploadStatus, error.message || 'Action failed', true);
   } finally {
@@ -672,44 +649,90 @@ async function uploadFile() {
   }
 }
 
-async function downloadOneCode(code) {
-  // consume_transfer marks the code used before Storage sends the bytes.
-  // Keep only a failed receipt, in this tab, for a short manual retry.
-  let receipt = pendingDownloads.get(code);
-  if (receipt && Date.now() >= receipt.expiresAt) {
-    pendingDownloads.delete(code);
-    receipt = null;
+class DeliveryError extends Error {
+  constructor(message, permanent = false) {
+    super(message);
+    this.permanent = permanent;
   }
-  if (!receipt) {
-    const { data, error } = await supabasePublic.rpc('consume_transfer', { p_code: code });
-    if (error) throw error;
-    const transfer = Array.isArray(data) ? data[0] : data;
-    if (!transfer) throw new Error('Value not found or already used.');
-    receipt = { transfer };
-  }
+}
 
-  const { transfer } = receipt;
-  if (!isFresh(transfer.created_at)) {
-    pendingDownloads.delete(code);
-    throw new Error('Value expired.');
+async function requestDelivery(body) {
+  const { data, error } = await supabasePublic.functions.invoke('file-delivery', { body });
+  const status = error?.context?.status || error?.status;
+  if (status === 404 || data?.error === 'unavailable') {
+    throw new DeliveryError('Code unavailable, expired, revoked or already used.', true);
   }
-  let resolved;
-  try {
-    resolved = await resolveTransferFile(transfer, supabasePublic);
-  } catch (error) {
-    receipt.expiresAt ??= Math.min(Date.now() + DOWNLOAD_RETRY_MS, Date.parse(transfer.created_at) + RETENTION_MS);
-    const remaining = receipt.expiresAt - Date.now();
-    if (remaining <= 0) throw error;
-    if (!pendingDownloads.has(code)) {
-      pendingDownloads.set(code, receipt);
-      setTimeout(() => {
-        if (pendingDownloads.get(code) === receipt) pendingDownloads.delete(code);
-      }, remaining);
-    }
-    throw new Error(`File retrieval failed. Retry in this tab within ${Math.ceil(remaining / 1000)}s.`);
-  }
+  if (status === 400) throw new DeliveryError('Invalid transfer request.', true);
+  if (status === 429) throw new DeliveryError('Too many requests. Wait before trying again.');
+  if (error || data?.error || !data) throw new DeliveryError('Delivery service unavailable.');
+  return data;
+}
+
+function forgetDownload(code) {
+  const state = pendingDownloads.get(code);
+  if (state) clearTimeout(state.timer);
   pendingDownloads.delete(code);
-  triggerDownload(resolved.blob, resolved.filename || `download-${code}`, resolved.contentType);
+}
+
+async function receiveTransfer(code, state) {
+  // Reuse the receipt even if the first claim response was lost.
+  let refreshAt = Date.now() + URL_REFRESH_MS;
+  const transfer = await requestDelivery({ action: 'claim', code, receipt: state.receipt });
+  let urls = transfer.urls;
+  const readPart = async (_url, index) => {
+    // Renew only between parts of this active download, never the manual retry window.
+    if (urls.length > 1 && Date.now() >= refreshAt) {
+      refreshAt = Date.now() + URL_REFRESH_MS;
+      const fresh = await requestDelivery({ action: 'refresh', receipt: state.receipt });
+      if (!Array.isArray(fresh.urls) || fresh.urls.length !== urls.length ||
+          fresh.original_name !== transfer.original_name || fresh.size_bytes !== transfer.size_bytes) {
+        throw new DeliveryError('Transfer details changed. Request a new code.', true);
+      }
+      urls = fresh.urls;
+    }
+    const response = await fetch(urls[index], { credentials: 'omit' });
+    if (!response.ok) throw new DeliveryError('Could not retrieve file data.');
+    return response.blob();
+  };
+  const blob = await assembleFile(transfer, urls, state.parts, readPart, downloadStatus);
+  triggerDownload(blob, transfer.original_name || `download-${code}`);
+}
+
+async function downloadOneCode(code) {
+  const previous = pendingDownloads.get(code);
+  if (previous && Date.now() >= previous.expiresAt) forgetDownload(code);
+  const state = pendingDownloads.get(code) || {
+    receipt: crypto.randomUUID(), parts: [], expiresAt: Date.now() + DOWNLOAD_RETRY_MS
+  };
+
+  try {
+    if (!state.received) {
+      await receiveTransfer(code, state);
+      state.parts.length = 0;
+      state.received = true;
+      state.expiresAt = Date.now() + DOWNLOAD_RETRY_MS;
+    }
+
+    // Receipt confirms arrival in this browser. Disk writes are outside the page's control.
+    const result = await requestDelivery({ action: 'received', receipt: state.receipt });
+    if (result.ok !== true) throw new DeliveryError('Receipt not confirmed.');
+    forgetDownload(code);
+    return {};
+  } catch (error) {
+    forgetDownload(code);
+    const remaining = state.expiresAt - Date.now();
+    const retry = !error.permanent && remaining > 0;
+    if (retry) {
+      pendingDownloads.set(code, state);
+      state.timer = setTimeout(() => forgetDownload(code), remaining);
+    }
+    const hint = retry ? ` Retry in this tab within ${Math.ceil(remaining / 1000)}s` : '';
+    if (state.received) {
+      return { retry, warning: 'Receipt not confirmed.' + (retry ? hint + ' to resend only the receipt.' : '') };
+    }
+    const message = error instanceof DeliveryError ? error.message : 'Could not retrieve file data.';
+    throw new Error(message + (retry ? hint + '.' : ''));
+  }
 }
 
 async function downloadWithCode() {
@@ -737,29 +760,31 @@ async function downloadWithCode() {
   setStatus(downloadStatus, `Checking ${codes.length} item(s)...`);
 
   const failed = [];
+  const warnings = [];
   let completed = 0;
 
   try {
     for (const code of codes) {
       try {
-        await downloadOneCode(code);
+        const result = await downloadOneCode(code);
+        if (result.warning) warnings.push(`${code} (${result.warning})`);
         for (const input of inputs) {
-          if (input.value === code) input.value = '';
+          if (!result.retry && input.value === code) input.value = '';
         }
         completed += 1;
-        setStatus(downloadStatus, `Downloads started: ${completed}/${codes.length}.`);
+        setStatus(downloadStatus, `Browser received ${completed}/${codes.length}.`);
         await new Promise((resolve) => setTimeout(resolve, 250));
       } catch (error) {
         failed.push(`${code} (${error.message || 'failed'})`);
       }
     }
 
-    if (failed.length) {
-      setStatus(downloadStatus, `Downloads started: ${completed}/${codes.length}. Failed: ${failed.join(', ')}`, true);
-      return;
-    }
-
-    setStatus(downloadStatus, `Downloads started: ${completed}/${codes.length}. Check your browser's downloads.`);
+    const summary = [`Browser received ${completed}/${codes.length}.`];
+    if (completed) summary.push('Check your browser’s downloads.');
+    if (failed.length) summary.push(`Failed: ${failed.join(', ')}`);
+    summary.push(...warnings);
+    setStatus(downloadStatus, summary.join(' '), Boolean(failed.length || warnings.length));
+    if (adminUser && completed) void loadAdminLogs();
   } catch (error) {
     setStatus(downloadStatus, error.message || 'Action failed', true);
   } finally {
@@ -770,21 +795,100 @@ async function downloadWithCode() {
 }
 
 
-async function adminDownload(objectPath, originalName, contentType) {
-  if (!adminUser) {
-    setStatus(adminLogStatus, 'Admin access required.', true);
-    return;
+function transferStatus(row) {
+  if (row.revoked_at) return 'Revoked';
+  if (row.received_at) return 'Browser received';
+  if (row.code_used_at) return 'Code used · receipt pending';
+  return 'Active';
+}
+
+function syncAdminCodes(rows) {
+  for (const { transfer } of uploadFileQueue) {
+    if (!transfer) continue;
+    const match = rows.find((row) => transfer.id ? row.id === transfer.id
+      : row.code === transfer.code && row.original_name === transfer.name);
+    if (!match) continue;
+    transfer.id = match.id;
+    transfer.status = transferStatus(match);
+    transfer.code = transfer.status === 'Active' ? match.code : null;
+  }
+  syncSelectionUI();
+}
+
+async function adminDownload(row, sessionAdmin) {
+  const state = pendingAdminDownloads.get(row.id) || { parts: [] };
+  const readPart = async (path) => {
+    if (adminUser !== sessionAdmin) throw new Error('Session ended.');
+    const { data, error } = await supabase.storage.from(BUCKET).download(path);
+    if (error) throw error;
+    return data;
+  };
+  try {
+    const blob = await assembleFile(row, row.paths, state.parts, readPart, adminLogStatus);
+    forgetAdminDownload(row.id);
+    if (adminUser !== sessionAdmin) return;
+    triggerDownload(blob, row.original_name);
+    setStatus(adminLogStatus, 'Browser received the file. Check your downloads.');
+  } catch (error) {
+    if (adminUser !== sessionAdmin) return;
+    if (!state.parts.length) throw error;
+    forgetAdminDownload(row.id);
+    pendingAdminDownloads.set(row.id, state);
+    state.timer = setTimeout(() => forgetAdminDownload(row.id), DOWNLOAD_RETRY_MS);
+    throw new Error('Download interrupted. Retry within 2 minutes to resume.');
+  }
+}
+
+function forgetAdminDownload(id) {
+  const state = pendingAdminDownloads.get(id);
+  if (state) clearTimeout(state.timer);
+  pendingAdminDownloads.delete(id);
+}
+
+function setAdminBusy(busy) {
+  adminRefreshBtn.disabled = busy;
+  for (const button of adminLogList.querySelectorAll('button')) button.disabled = busy;
+}
+
+async function adminAction(action, row, rows) {
+  if (!adminUser || adminRefreshBtn.disabled) return;
+  const sessionAdmin = adminUser;
+  const reissue = action === 'reissue';
+  if (action !== 'download') {
+    const prompt = reissue
+      ? 'Issue a new code and invalidate the old code'
+      : 'Revoke access through this code';
+    if (!window.confirm(`${prompt} for “${row.original_name}”?\nThis cannot recall data already sent.`)) return;
   }
 
-  const sessionAdmin = adminUser;
+  setAdminBusy(true);
   try {
-    const resolved = await resolveTransferFile(
-      { object_path: objectPath, original_name: originalName, content_type: contentType },
-      supabase
-    );
-    if (adminUser === sessionAdmin) triggerDownload(resolved.blob, resolved.filename || 'file.bin', resolved.contentType);
+    if (action === 'download') {
+      await adminDownload(row, sessionAdmin);
+      return;
+    }
+
+    const { data, error } = await supabase.rpc(reissue ? 'file_reissue' : 'file_revoke', {
+      p_id: row.id, p_expected_code: row.code
+    });
+    if (adminUser !== sessionAdmin) return;
+    if (error) throw error;
+    if (reissue ? typeof data !== 'string' || !/^\d{3}$/.test(data) || data === row.code : data !== true) {
+      throw new Error('Code update not confirmed. Refresh the log and check the current code.');
+    }
+
+    forgetDownload(row.code);
+    if (reissue) {
+      Object.assign(row, { code: data, revoked_at: null, code_used_at: null, received_at: null });
+    } else {
+      row.revoked_at = new Date().toISOString();
+    }
+    renderAdminRows(rows);
+    setStatus(adminLogStatus, reissue ? `New code for ${row.original_name}: ${data}` : 'Code revoked.');
   } catch (error) {
-    if (adminUser === sessionAdmin) setStatus(adminLogStatus, error.message || 'Admin download failed.', true);
+    if (adminUser === sessionAdmin) setStatus(adminLogStatus, error.message || 'Action failed. Refresh the log.', true);
+  } finally {
+    if (adminUser === sessionAdmin) setAdminBusy(false);
   }
 }
 
@@ -792,28 +896,23 @@ function renderAdminRows(rows) {
   adminLogList.innerHTML = '';
   if (!adminUser) return;
 
-  if (!rows.length) {
-    setStatus(adminLogStatus, 'No transfer logs found.');
-    return;
-  }
-
   const freshRows = rows.filter((row) => isFresh(row.created_at));
+  syncAdminCodes(freshRows);
   if (!freshRows.length) {
-    setStatus(adminLogStatus, 'No logs in last 7 days.');
+    setStatus(adminLogStatus, 'No logs in the last 7 days.');
     return;
   }
-
   setStatus(adminLogStatus, `Showing ${freshRows.length} item(s), last 7 days.`);
 
-  freshRows.forEach((row) => {
+  for (const row of freshRows) {
     const entry = document.createElement('div');
     entry.className = 'admin-log-item';
 
     const top = document.createElement('div');
     top.className = 'admin-log-head';
-    const unused = row.code_used_at === null;
-    top.textContent = `${row.original_name} · ${unused ? 'active' : 'used'}`;
-    if (unused && /^\d{3}$/.test(row.code)) {
+    const status = transferStatus(row);
+    top.textContent = `${row.original_name} · ${status}`;
+    if (status === 'Active' && /^\d{3}$/.test(row.code)) {
       const code = document.createElement('code');
       code.className = 'admin-transfer-code';
       code.textContent = row.code;
@@ -822,46 +921,26 @@ function renderAdminRows(rows) {
 
     const meta = document.createElement('div');
     meta.className = 'admin-log-meta';
-    meta.textContent = `Created: ${new Date(row.created_at).toLocaleString()}`;
+    const info = [`Created ${new Date(row.created_at).toLocaleString()}`];
+    if (row.paths.length > 1) info.push(`${row.paths.length} parts`);
+    if (row.received_at) info.push(`Browser received ${new Date(row.received_at).toLocaleString()}`);
+    meta.textContent = info.join(' · ');
 
     const rowActions = document.createElement('div');
     rowActions.className = 'admin-log-actions';
-    const dlBtn = document.createElement('button');
-    dlBtn.type = 'button';
-    dlBtn.textContent = 'Download';
-    dlBtn.addEventListener('click', () => {
-      adminDownload(row.object_path, row.original_name, row.content_type);
-    });
-
-    rowActions.appendChild(dlBtn);
-
-    entry.appendChild(top);
-    entry.appendChild(meta);
-    entry.appendChild(rowActions);
-    adminLogList.appendChild(entry);
-  });
-}
-
-async function cleanupExpiredTransfers(sessionAdmin) {
-  const cutoff = new Date(Date.now() - RETENTION_MS).toISOString();
-  const { data: expired, error } = await supabase
-    .from('transfers')
-    .select('object_path')
-    .lt('created_at', cutoff)
-    .order('created_at', { ascending: true })
-    .limit(EXPIRY_BATCH_SIZE);
-  if (error) throw error;
-
-  let failures = 0;
-  for (const row of expired) {
-    if (adminUser !== sessionAdmin) break;
-    try {
-      await removeTransferFile(row.object_path, true);
-    } catch {
-      failures += 1;
+    const actions = [['download', 'Download'], ['reissue', 'Reissue']];
+    if (!row.revoked_at) actions.push(['revoke', 'Revoke']);
+    for (const [action, label] of actions) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = label;
+      button.dataset.action = action;
+      button.addEventListener('click', () => adminAction(action, row, freshRows));
+      rowActions.appendChild(button);
     }
+    entry.append(top, meta, rowActions);
+    adminLogList.appendChild(entry);
   }
-  if (failures) throw new Error(`Could not clean up ${failures} expired transfer(s).`);
 }
 
 async function loadAdminLogs() {
@@ -869,24 +948,17 @@ async function loadAdminLogs() {
   if (!ensureSupabaseReady(adminLogStatus)) return;
 
   const sessionAdmin = adminUser;
-  adminRefreshBtn.disabled = true;
+  setAdminBusy(true);
   setStatus(adminLogStatus, 'Loading...');
 
   try {
-    const { data: rows, error } = await supabase
-      .from('transfers')
-      .select('code, object_path, original_name, content_type, created_at, code_used_at')
-      .order('created_at', { ascending: false })
-      .limit(200);
-
+    const { data: rows, error } = await supabase.rpc('file_admin_list');
     if (error) throw error;
-    if (adminUser !== sessionAdmin) return;
-    renderAdminRows(rows);
-    await cleanupExpiredTransfers(sessionAdmin);
+    if (adminUser === sessionAdmin) renderAdminRows(rows);
   } catch (error) {
     if (adminUser === sessionAdmin) setStatus(adminLogStatus, error.message || 'Could not load admin logs.', true);
   } finally {
-    if (adminUser === sessionAdmin) adminRefreshBtn.disabled = false;
+    if (adminUser === sessionAdmin) setAdminBusy(false);
   }
 }
 
@@ -931,7 +1003,7 @@ if (uploadQueue) {
     const action = target.dataset.action;
     if (!queueId) return;
     if (action === 'retry') {
-      updateQueueItem(queueId, { status: 'queued', error: '', progress: 0, parts: [] });
+      updateQueueItem(queueId, { status: 'queued', error: '', progress: 0, transfer: null });
       setStatus(uploadStatus, 'Queue item ready to retry.');
       return;
     }

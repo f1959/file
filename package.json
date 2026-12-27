@@ -7,9 +7,10 @@
     "start": "node server.js",
     "dev": "node server.js",
     "check": "node --check server.js && node --check app.js && node --check public/app.js",
-    "test": "node --test tests/transfer.test.cjs"
+    "test": "node --test tests/transfer.test.cjs tests/database.mjs"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.4.1",
     "jsdom": "^30.1.2"
   }
 }
